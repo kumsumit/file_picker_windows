@@ -1,8 +1,6 @@
 import 'dart:ffi';
 import 'dart:io';
 import 'dart:isolate';
-import 'dart:math';
-import 'dart:typed_data';
 
 import 'package:ffi/ffi.dart';
 import 'package:file_picker_platform_interface/file_picker_platform_interface.dart';
@@ -22,9 +20,6 @@ class FilePickerWindows extends FilePickerPlatform {
     FilePickerPlatform.instance = FilePickerWindows();
   }
 
-  /// The buffer size in characters allocated for `lpstrFile` in [OPENFILENAMEW].
-  static const _lpstrFileBufferSize = 8192 * maximumPathLength;
-
   /// Filter string for any file type.
   static const _anyFilter = 'All Files (*.*)\x00*.*\x00\x00';
 
@@ -43,12 +38,6 @@ class FilePickerWindows extends FilePickerPlatform {
   /// Filter string for video file types.
   static const _videoFilter =
       'Videos (*.avi,*.flv,*.mkv,*.mov,*.mp4,*.mpeg,*.webm,*.wmv)\x00*.avi;*.flv;*.mkv;*.mov;*.mp4;*.mpeg;*.webm;*.wmv\x00\x00';
-
-  /// Private getter for opening the `comdlg32.dll` dynamic library.
-  DynamicLibrary get _comdlg32 => DynamicLibrary.open('comdlg32.dll');
-
-  /// Private getter for opening the `user32.dll` dynamic library.
-  DynamicLibrary get _user32 => DynamicLibrary.open('user32.dll');
 
   @override
   Future<PlatformFile?> pickFile({
@@ -289,49 +278,6 @@ class FilePickerWindows extends FilePickerPlatform {
     return null;
   }
 
-  /// Opens the Win32 file picker dialog using [GetOpenFileNameW].
-  List<String>? _pickFiles(OpenSaveFileArgs args) {
-    final getOpenFileNameW = _comdlg32
-        .lookupFunction<GetOpenFileNameW, GetOpenFileNameWDart>(
-          'GetOpenFileNameW',
-        );
-
-    final Pointer<OPENFILENAMEW> openFileNameW = _instantiateOpenFileNameW(
-      args,
-    );
-
-    final result = getOpenFileNameW(openFileNameW);
-    final files = switch (result) {
-      1 => extractSelectedFilesFromOpenFileNameW(openFileNameW.ref),
-      _ => null,
-    };
-    _freeMemory(openFileNameW);
-    return files;
-  }
-
-  /// Opens the Win32 save file dialog using [GetSaveFileNameW].
-  String? _saveFile(OpenSaveFileArgs args) {
-    final getSaveFileNameW = _comdlg32
-        .lookupFunction<GetSaveFileNameW, GetSaveFileNameWDart>(
-          'GetSaveFileNameW',
-        );
-
-    final Pointer<OPENFILENAMEW> openFileNameW = _instantiateOpenFileNameW(
-      args,
-    );
-
-    final result = getSaveFileNameW(openFileNameW);
-    final returnValue = switch (result) {
-      1 => extractSelectedFilesFromOpenFileNameW(
-        openFileNameW.ref,
-        isResultFromSaveFileDialog: true,
-      ).firstOrNull,
-      _ => null,
-    };
-    _freeMemory(openFileNameW);
-    return returnValue;
-  }
-
   /// Converts a [FileType] enum and allowed extension list into a null-terminated
   /// Win32 file filter string for `OPENFILENAMEW`.
   String fileTypeToFileFilter(FileType type, List<String>? allowedExtensions) {
@@ -418,90 +364,176 @@ class FilePickerWindows extends FilePickerPlatform {
     return filePaths;
   }
 
-  /// Allocates and populates an [OPENFILENAMEW] struct with native memory for Win32 API calls.
-  Pointer<OPENFILENAMEW> _instantiateOpenFileNameW(OpenSaveFileArgs args) {
-    final Pointer<OPENFILENAMEW> openFileNameW = calloc<OPENFILENAMEW>();
-
-    openFileNameW.ref.lStructSize = sizeOf<OPENFILENAMEW>();
-    openFileNameW.ref.lpstrTitle = (args.dialogTitle ?? 'Select File')
-        .toNativeUtf16();
-    openFileNameW.ref.lpstrFile = calloc.allocate<Utf16>(_lpstrFileBufferSize);
-    openFileNameW.ref.lpstrFilter = fileTypeToFileFilter(
-      args.type,
-      args.allowedExtensions,
-    ).toNativeUtf16();
-    openFileNameW.ref.nMaxFile = _lpstrFileBufferSize;
-    openFileNameW.ref.lpstrInitialDir = (args.initialDirectory ?? '')
-        .toNativeUtf16();
-    openFileNameW.ref.flags =
-        ofnExplorer | ofnFileMustExist | ofnHideReadOnly | ofnNoChangeDir;
-
-    if (args.lockParentWindow) {
-      openFileNameW.ref.hwndOwner = args.parentWindowHandle != null
-          ? Pointer.fromAddress(args.parentWindowHandle!)
-          : _getWindowHandle();
-    }
-
-    if (args.allowMultiple) {
-      openFileNameW.ref.flags |= ofnAllowMultiSelect;
-    }
-
-    if (args.confirmOverwrite) {
-      openFileNameW.ref.flags |= ofnOverwritePrompt;
-    }
-
-    if (args.defaultFileName case final defaultFileName?) {
-      validateFileName(defaultFileName);
-
-      final Uint16List nativeString = openFileNameW.ref.lpstrFile
-          .cast<Uint16>()
-          .asTypedList(maximumPathLength);
-      final safeName = defaultFileName.substring(
-        0,
-        min(maximumPathLength - 1, defaultFileName.length),
-      );
-      final units = safeName.codeUnits;
-      nativeString.setRange(0, units.length, units);
-      nativeString[units.length] = 0;
-    }
-
-    return openFileNameW;
-  }
-
-  /// Retrieves the HWND handle of the Flutter runner window using `user32.dll`.
-  Pointer _getWindowHandle() {
-    final findWindowA = _user32
-        .lookupFunction<
-          Int32 Function(Pointer<Utf8> lpClassName, Pointer<Utf8> lpWindowName),
-          int Function(Pointer<Utf8> lpClassName, Pointer<Utf8> lpWindowName)
-        >('FindWindowA');
-
-    int hWnd = findWindowA(
-      'FLUTTER_RUNNER_WIN32_WINDOW'.toNativeUtf8(),
-      nullptr,
-    );
-
-    return Pointer.fromAddress(hWnd);
-  }
-
-  /// Frees allocated native memory for an [OPENFILENAMEW] pointer.
-  void _freeMemory(Pointer<OPENFILENAMEW> openFileNameW) {
-    calloc.free(openFileNameW.ref.lpstrTitle);
-    calloc.free(openFileNameW.ref.lpstrFile);
-    calloc.free(openFileNameW.ref.lpstrFilter);
-    calloc.free(openFileNameW.ref.lpstrInitialDir);
-    calloc.free(openFileNameW);
-  }
-
   /// Top-level isolate callback to invoke [_pickFiles].
   static void _callPickFiles(OpenSaveFileArgs args) {
-    final impl = FilePickerWindows();
-    args.port.send(impl._pickFiles(args));
+    args.port.send(_pickFilesWithCommonItemDialog(args));
   }
 
   /// Top-level isolate callback to invoke [_saveFile].
   static void _callSaveFile(OpenSaveFileArgs args) {
-    final impl = FilePickerWindows();
-    args.port.send(impl._saveFile(args));
+    args.port.send(_saveFileWithCommonItemDialog(args));
+  }
+
+  static List<String>? _pickFilesWithCommonItemDialog(OpenSaveFileArgs args) {
+    final hr = CoInitializeEx(
+      COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE,
+    );
+    if (hr.isError) throw WindowsException(hr);
+
+    try {
+      return using((arena) {
+        final dialog = arena.com<IFileOpenDialog>(FileOpenDialog);
+        var options =
+            dialog.getOptions() |
+            FOS_FORCEFILESYSTEM |
+            FOS_FILEMUSTEXIST |
+            FOS_PATHMUSTEXIST |
+            FOS_NOCHANGEDIR;
+        if (args.allowMultiple) options |= FOS_ALLOWMULTISELECT;
+        dialog.setOptions(FILEOPENDIALOGOPTIONS(options));
+        _configureCommonItemDialog(dialog, args, arena);
+
+        try {
+          dialog.show(_ownerWindow(args));
+        } on WindowsException catch (error) {
+          if (error.hr == HRESULT_FROM_WIN32(ERROR_CANCELLED)) return null;
+          rethrow;
+        }
+
+        if (!args.allowMultiple) {
+          final result = dialog.getResult();
+          if (result == null) return null;
+          return [_shellItemPath(arena.adopt(result))];
+        }
+
+        final results = dialog.getResults();
+        if (results == null) return null;
+        final adoptedResults = arena.adopt(results);
+        return [
+          for (var index = 0; index < adoptedResults.getCount(); index++)
+            if (adoptedResults.getItemAt(index) case final item?)
+              _shellItemPath(arena.adopt(item)),
+        ];
+      });
+    } finally {
+      CoUninitialize();
+    }
+  }
+
+  static String? _saveFileWithCommonItemDialog(OpenSaveFileArgs args) {
+    final hr = CoInitializeEx(
+      COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE,
+    );
+    if (hr.isError) throw WindowsException(hr);
+
+    try {
+      return using((arena) {
+        final dialog = arena.com<IFileSaveDialog>(FileSaveDialog);
+        var options =
+            dialog.getOptions() |
+            FOS_FORCEFILESYSTEM |
+            FOS_PATHMUSTEXIST |
+            FOS_NOCHANGEDIR;
+        if (args.confirmOverwrite) options |= FOS_OVERWRITEPROMPT;
+        dialog.setOptions(FILEOPENDIALOGOPTIONS(options));
+        _configureCommonItemDialog(dialog, args, arena);
+        if (args.defaultFileName case final fileName?) {
+          FilePickerWindows().validateFileName(fileName);
+          dialog.setFileName(arena.pcwstr(fileName));
+          final defaultExtension = extension(fileName).replaceFirst('.', '');
+          if (defaultExtension.isNotEmpty) {
+            dialog.setDefaultExtension(arena.pcwstr(defaultExtension));
+          }
+        }
+
+        try {
+          dialog.show(_ownerWindow(args));
+        } on WindowsException catch (error) {
+          if (error.hr == HRESULT_FROM_WIN32(ERROR_CANCELLED)) return null;
+          rethrow;
+        }
+
+        final result = dialog.getResult();
+        return result == null ? null : _shellItemPath(arena.adopt(result));
+      });
+    } finally {
+      CoUninitialize();
+    }
+  }
+
+  static void _configureCommonItemDialog(
+    IFileDialog dialog,
+    OpenSaveFileArgs args,
+    Arena arena,
+  ) {
+    dialog.setTitle(arena.pcwstr(args.dialogTitle ?? 'Select File'));
+    if (args.initialDirectory case final initialDirectory?) {
+      final folder = arena.adopt(
+        SHCreateItemFromParsingName<IShellItem>(
+          arena.pcwstr(initialDirectory),
+          null,
+        ),
+      );
+      dialog.setFolder(folder);
+    }
+
+    final filters = _filterSpecs(args.type, args.allowedExtensions);
+    final nativeFilters = arena<COMDLG_FILTERSPEC>(filters.length);
+    for (var index = 0; index < filters.length; index++) {
+      nativeFilters[index]
+        ..pszName = arena.pwstr(filters[index].$1)
+        ..pszSpec = arena.pwstr(filters[index].$2);
+    }
+    dialog.setFileTypes(filters.length, nativeFilters);
+    dialog.setFileTypeIndex(1);
+  }
+
+  static List<(String, String)> _filterSpecs(
+    FileType type,
+    List<String>? allowedExtensions,
+  ) {
+    if (type == FileType.custom &&
+        (allowedExtensions == null || allowedExtensions.isEmpty)) {
+      throw ArgumentError(
+        'If type is set to FileType.custom, allowedExtensions cannot be null or empty.',
+      );
+    }
+    return switch (type) {
+      FileType.any => const [('All files', '*.*')],
+      FileType.audio => const [
+        ('Audio files', '*.aac;*.midi;*.mp3;*.ogg;*.wav;*.m4a'),
+      ],
+      FileType.custom => [
+        ('Supported files', allowedExtensions!.map((e) => '*.$e').join(';')),
+      ],
+      FileType.image => const [
+        ('Image files', '*.bmp;*.gif;*.jpeg;*.jpg;*.png;*.webp'),
+      ],
+      FileType.media => const [
+        (
+          'All media',
+          '*.avi;*.flv;*.mkv;*.mov;*.mp4;*.mpeg;*.webm;*.wmv;*.bmp;*.gif;*.jpeg;*.jpg;*.png;*.webp',
+        ),
+      ],
+      FileType.video => const [
+        ('Video files', '*.avi;*.flv;*.mkv;*.mov;*.mp4;*.mpeg;*.webm;*.wmv'),
+      ],
+    };
+  }
+
+  static HWND? _ownerWindow(OpenSaveFileArgs args) {
+    if (!args.lockParentWindow) return null;
+    return args.parentWindowHandle != null
+        ? Pointer.fromAddress(args.parentWindowHandle!) as HWND
+        : GetForegroundWindow();
+  }
+
+  static String _shellItemPath(IShellItem item) {
+    final path = item.getDisplayName(SIGDN_FILESYSPATH);
+    try {
+      return path.toDartString();
+    } finally {
+      CoTaskMemFree(path);
+    }
   }
 }
